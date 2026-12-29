@@ -81,7 +81,9 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   }
   // ?v=photos (lien d'un email) → ouvre directement le bon onglet.
   const v = new URLSearchParams(location.search).get("v");
-  location.replace("mon-espace.html" + (v && /^[a-z]+$/.test(v) ? "?v=" + v : ""));
+  // Le code reste dans l'adresse : si la cliente ajoute son suivi à l'écran d'accueil,
+  // l'icône rouvrira son espace déjà connecté (mini-appli, voir js/push-espace.js).
+  location.replace("mon-espace.html?code=" + encodeURIComponent(code.toUpperCase()) + (v && /^[a-z]+$/.test(v) ? "&v=" + v : ""));
 });
 </script>
 </body>

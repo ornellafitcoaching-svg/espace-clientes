@@ -9,6 +9,15 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600;1,700&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/app.css?v=f03">
+<!-- Mini-appli « Mon suivi » (écran d'accueil + notifications) — js/push-espace.js.
+     Pas de start_url dans le manifeste : l'icône rouvre l'adresse courante, qui contient
+     le code de la cliente (mon-espace.html?code=…) → connexion automatique. -->
+<link rel="manifest" href="manifest-espace.webmanifest">
+<link rel="apple-touch-icon" href="img/espace-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Mon suivi">
+<meta name="theme-color" content="#2C1F1A">
 </head>
 <body>
 <header class="topbar">
@@ -18,6 +27,7 @@
   <button class="btn-ghost btn-sm" id="logout">Déconnexion</button>
 </header>
 
+<div class="wrap wrap-narrow" id="pushEspace" style="display:none;padding-top:16px;padding-bottom:0"></div>
 <main class="wrap wrap-narrow" id="main" style="padding-bottom:96px">
   <div class="loader"><div class="spin"></div></div>
 </main>
@@ -32,6 +42,7 @@
 <script src="js/ui/modal.js?v=m1"></script>
 <script src="js/ui/wizard.js?v=q4"></script>
 <script src="js/ui/progress.js?v=e99"></script>
+<script src="js/push-espace.js?v=n1"></script>
 <script>
 let D = null;          // dossier de la cliente
 let VIEW = new URLSearchParams(location.search).get("v") || "accueil";  // vue courante (?v=photos depuis l'email)
@@ -1443,6 +1454,20 @@ document.getElementById("main").addEventListener("click", (e)=>{
 
 // ============================ INIT ============================
 (async ()=>{
+  // Mini-appli : ?code=… dans l'adresse (icône de l'écran d'accueil, lien perso) →
+  // si la session ouverte n'est pas celle de ce code, on se connecte avec lui.
+  try {
+    const urlCode = (new URLSearchParams(location.search).get("code") || "").trim();
+    if (urlCode) {
+      const ss = await sb.auth.getSession();
+      const em = (ss && ss.data && ss.data.session && ss.data.session.user && ss.data.session.user.email) || "";
+      if (em.split("@")[0].toUpperCase() !== urlCode.toUpperCase()) {
+        try { await sb.auth.signOut(); } catch(_) {}
+        const { error } = await Auth.signInCliente(urlCode);
+        if (error) { location.replace("espace.html"); return; }
+      }
+    }
+  } catch(e){ console.error(e); }
   const p = await Auth.requireCliente(); if (!p) return;
   document.getElementById("who").textContent = p.prenom || "";
   document.getElementById("logout").onclick = ()=>Auth.signOutCliente();
@@ -1499,6 +1524,8 @@ document.getElementById("main").addEventListener("click", (e)=>{
   try { mountWhatsApp(); } catch(e){ console.error(e); }
   try { computeSeanceNotif(); } catch(e){ console.error(e); }
   try { render(); } catch(e){ console.error(e); }
+  // Mini-appli + notifications (bloc au-dessus du contenu, n'empêche jamais l'affichage).
+  try { PushEspace.init({ tu: D.cliente.tutoiement !== false, code: D.cliente.access_code }); } catch(e){ console.error(e); }
   // Enregistre la connexion (dernière visite + compteur) — totalement découplé du chargement.
   // NB : le builder Supabase n'a pas de .catch → on l'enveloppe dans Promise.resolve.
   try { Promise.resolve(sb.rpc("touch_connexion")).catch(()=>{}); } catch(e){ console.error(e); }
