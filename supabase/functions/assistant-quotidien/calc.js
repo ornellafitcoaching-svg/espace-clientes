@@ -129,7 +129,9 @@ window.Calc = {
     const joursAvant = prochain ? this.daysFromToday(prochain) : null;
     let statut = "ajour";
     if (joursAvant !== null && joursAvant < 0) statut = "retard";
-    else if (joursAvant !== null && joursAvant <= 3) statut = "bientot";
+    // Alerte « bientôt » 7 jours avant l'échéance (au lieu de 3) : Ornella veut ne jamais
+    // être en retard sur un programme → elle a une semaine pour le préparer.
+    else if (joursAvant !== null && joursAvant <= 7) statut = "bientot";
     return { kind, jamais: false, dernier, prochain, joursAvant, statut };
   },
   alertes(c) {
