@@ -63,7 +63,12 @@ window.Calc = {
     const prevues = (accompagnement && accompagnement.seances_prevues) || 0;
     // Report initial (séances déjà faites au CRM, dates inconnues) + séances réelles cochées.
     const init = (accompagnement && accompagnement.seances_faites_init) || 0;
-    const realisees = init + (seances || []).filter((s) => s.statut === "realisee").length;
+    // Seulement les séances du forfait EN COURS (date ≥ date de début) : après un
+    // renouvellement, celles de l'ancien forfait ne comptent plus (ex. Anne : 1/12, pas 10/12).
+    // Même règle que la numérotation « n/total » de l'agenda Google (agenda-sync).
+    const debut = accompagnement && accompagnement.date_debut;
+    const realisees = init + (seances || []).filter((s) =>
+      s.statut === "realisee" && (!debut || !s.date || s.date >= debut)).length;
     const restantes = Math.max(0, prevues - realisees);
     const pct = prevues > 0 ? Math.round((realisees / prevues) * 100) : 0;
     return { prevues, realisees, restantes, pct };

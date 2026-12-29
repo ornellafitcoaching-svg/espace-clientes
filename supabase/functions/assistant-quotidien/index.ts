@@ -9,10 +9,34 @@
 //     rattacher, qui doit de l'argent, fins de suivi à renouveler, et les rappels
 //     WhatsApp à envoyer elle-même (clientes sans email) avec liens pré-remplis.
 //
+// v8 : clientes.rappels_email = false → aucun rappel J-1 (ni mail, ni lien WhatsApp).
+// v9 : chaque tâche du récap a un lien « ✅ C'est fait » (lien signé) qui la coche.
+// v10 : moins de répétitions —
+//   • une tâche s'affiche le jour J et le lendemain (« dernier rappel »), puis
+//     plus jamais en détail (juste un compteur « N autres en retard ») ;
+//   • auto-coche des tâches d'encaissement d'une cliente (« encaisser 150 € »,
+//     « récupérer les 25 € »…) dès qu'un paiement ≥ ce montant est saisi.
+// v11 : le lieu affiché (rappel J-1 et récap) est celui de la SÉANCE (seances.lieu,
+//     ex. la salle) ; à défaut seulement, l'adresse de la cliente.
+// v12 : les séances de la VEILLE restées « prevue » (Ornella a oublié de cocher) sont
+//     cochées d'office « realisee » et listées dans le récap, chacune avec un lien signé
+//     « ❌ Pas eu lieu » qui la passe en « annulee ». Uniquement la veille, jamais plus ancien.
+// v13 : bloc « ⏰ Suivi clientes » en tête du récap : bilans en retard / à faire,
+//     programmes sport et nutrition à envoyer / renouveler, bilan de fin, renouvellement,
+//     séances à caler — EXACTEMENT les alertes du tableau de bord coach (Calc.alertes,
+//     js/calc.js), avec le message WhatsApp pré-rempli. Le nombre de retards est dans
+//     l'objet du mail (visible dans la notification du téléphone).
+//     ⚠️ DÉPLOIEMENT : lancer d'abord `node tools/build-calc-suivi.mjs` (régénère
+//     calc.js ici à partir de js/calc.js), puis déployer index.ts + calc.js.
 // Appel : header x-cron-secret (private.config cron_secret). ?dry=1 → n'envoie rien,
-// renvoie le contenu (test). Une seule exécution par jour → aucun doublon.
+// ne coche rien, renvoie le contenu (test). Une seule exécution par jour.
 // ============================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
+
+// Logique partagée avec l'espace coach (js/calc.js copié au déploiement).
+(globalThis as any).window = globalThis;
+await import("./calc.js");
+const Calc = (globalThis as any).Calc;
 
 const supa = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false },
@@ -22,12 +46,24 @@ const SENDER = { email: "contact@ornellafitcoaching.com", name: "Ornella Fit Coa
 const ORNELLA = "ornellafit.coaching@gmail.com";
 const ESPACE = "https://espace.ornellafitcoaching.com";
 const WA_ORNELLA = "33756834626";
+const FN_URL = "https://xvetwfqzkkcfchxxifuu.supabase.co/functions/v1/assistant-quotidien";
 
 async function secret(name: string, key: string) {
   const env = Deno.env.get(name);
   if (env) return env;
   const { data } = await supa.rpc("get_private_config", { k: key });
   return (data as string | null) ?? "";
+}
+// Signature des liens (HMAC-SHA256) : « tache:<id> » pour « C'est fait », « seance:<id> » pour « Pas eu lieu ».
+async function hmac(texte: string, cle: string) {
+  const k = await crypto.subtle.importKey("raw", new TextEncoder().encode(cle), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+  const s = await crypto.subtle.sign("HMAC", k, new TextEncoder().encode(texte));
+  return Array.from(new Uint8Array(s)).map((x) => x.toString(16).padStart(2, "0")).join("").slice(0, 32);
+}
+const signe = (id: string, cle: string) => hmac("tache:" + id, cle);
+const signeSeance = (id: string, cle: string) => hmac("seance:" + id, cle);
+function page(msg: string, status = 200) {
+  return new Response(msg, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
 }
 // Date du jour à Paris (YYYY-MM-DD) + décalage en jours.
 function parisDay(offset = 0) {
@@ -66,37 +102,148 @@ async function send(to: string, name: string, subject: string, html: string, dry
   return r.ok ? "ok" : "erreur " + r.status;
 }
 
+// ---- Suivi clientes (v13) : mêmes alertes que le tableau de bord coach -----
+// Dossiers construits comme dans coach.html (loadDashboard) puis Calc.alertes(c).
+// Renvoie { retard: [li…], bientot: [li…] }.
+async function suiviClientes(clientes: any[]) {
+  const [acc, sea, bil, bdem, prog, mens, qi, qn] = await Promise.all([
+    supa.from("accompagnements").select("cliente_id,seances_prevues,seances_faites_init,date_debut,date_fin,nutrition_active,nb_mois,prix,montant_du,formule"),
+    supa.from("seances").select("id,cliente_id,statut,date,type,heure"),
+    supa.from("bilans").select("cliente_id,date,saisi_par,created_at"),
+    supa.from("bilans_demarrage").select("cliente_id,date,saisi_par,created_at"),
+    supa.from("programmes").select("cliente_id,kind,envoye,date_envoi,date_fin,created_at"),
+    supa.from("mensurations").select("cliente_id,type,saisi_par,created_at,date"),
+    supa.from("questionnaire_initial").select("cliente_id,date,saisi_par,created_at"),
+    supa.from("questionnaire_nutrition").select("cliente_id,date,saisi_par,created_at"),
+  ]);
+  const group = (r: any) => { const m: Record<string, any[]> = {}; (r.data || []).forEach((x: any) => (m[x.cliente_id] ||= []).push(x)); return m; };
+  const A: Record<string, any> = {}; (acc.data || []).forEach((a: any) => (A[a.cliente_id] = a));
+  const S = group(sea), B = group(bil), BD = group(bdem), P = group(prog), M = group(mens), QI = group(qi), QN = group(qn);
+  const retard: string[] = [], bientot: string[] = [];
+  const li = (t: string) => `<li style="margin:5px 0">${t}</li>`;
+  const wa = (c: any, msg: string, label: string) => {
+    const h = waLink(c.telephone, msg);
+    return h ? ` · <a href="${h}" style="color:#2E7D4F;font-weight:700;text-decoration:none">📲 ${label}</a>` : "";
+  };
+  const quand = (ymd: string | null) => (ymd ? jourLong(ymd) : "");
+  for (const cl of clientes) {
+    const c = {
+      cliente: cl, accompagnement: A[cl.id] || null, seances: S[cl.id] || [], bilans: B[cl.id] || [],
+      bilansDemarrage: BD[cl.id] || [], programmes: P[cl.id] || [], mensurations: M[cl.id] || [],
+      questionnaireInitial: QI[cl.id] || [], questionnaireNutrition: QN[cl.id] || [],
+    };
+    let al: any[] = [];
+    try { al = Calc.alertes(c); } catch (_) { continue; }
+    const nom = `<strong>${esc(cl.prenom)}</strong>`;
+    for (const a of al) {
+      if (a.type === "bilan") {
+        const b = Calc.bilanEtat(c);
+        const enRetard = b.joursAvant !== null && b.joursAvant < 0;
+        const txt = `${nom} — bilan ${enRetard ? `<span style="color:#C0564B">en retard depuis le ${quand(b.prochain)}</span>` : `à faire le ${quand(b.prochain)}`}${wa(cl, Calc.bilanMsg(cl, enRetard), "lui demander")}`;
+        (enRetard ? retard : bientot).push(li(txt));
+      } else if (a.type === "bilan_fin") {
+        retard.push(li(`${nom} — 🏁 bilan de fin à faire${wa(cl, Calc.bilanFinMsg(cl), "lui demander")}`));
+      } else if (a.type === "fin_termine") {
+        retard.push(li(`${nom} — ⏳ ${esc(a.label)}${wa(cl, Calc.renouvellementMsg(cl), "proposer la suite")}`));
+      } else if (a.type === "programme" || a.type === "nutrition_mensuelle") {
+        const ps = Calc.programmeStatus(c, a.type === "programme" ? "sportif" : "nutrition");
+        const enRetard = !ps || ps.jamais || ps.statut === "retard";
+        const date = ps && ps.prochain ? (enRetard ? ` <span style="color:#C0564B">(échéance dépassée : ${quand(ps.prochain)})</span>` : ` (pour le ${quand(ps.prochain)})`) : "";
+        (enRetard ? retard : bientot).push(li(`${nom} — ${a.icon} ${esc(a.label)}${date}`));
+      } else if (a.type === "prevoir_seances" || a.type === "seances") {
+        const st = Calc.seancesStats(c.accompagnement, c.seances);
+        bientot.push(li(`${nom} — ${a.icon} ${esc(a.label)} (${st.restantes} restante${st.restantes > 1 ? "s" : ""} au forfait)`));
+      }
+    }
+  }
+  return { retard, bientot };
+}
+
 Deno.serve(async (req) => {
   const CRON = await secret("CRON_SECRET", "cron_secret");
+  const url = new URL(req.url);
+
+  // ---- Lien « ✅ C'est fait » depuis le récap ------------------------------
+  const fait = url.searchParams.get("fait");
+  if (fait) {
+    if (!CRON || !/^[0-9a-f-]{36}$/i.test(fait) || url.searchParams.get("s") !== (await signe(fait, CRON))) return page("Lien invalide.", 403);
+    const { data, error } = await supa.from("taches_coach").update({ faite: true, faite_le: new Date().toISOString() }).eq("id", fait).select("titre");
+    if (error) return page("Oups, erreur : " + error.message, 500);
+    const titre = data && data[0] ? data[0].titre : "Tâche";
+    return page(`✅ C'est noté, Ornella !\n\n« ${titre} » est cochée : elle ne reviendra plus dans ton récap du matin.\n\nTu peux fermer cette page.`);
+  }
+
+  // ---- Lien « ❌ Pas eu lieu » (séance de la veille cochée d'office) --------
+  const pasFaite = url.searchParams.get("pasfaite");
+  if (pasFaite) {
+    if (!CRON || !/^[0-9a-f-]{36}$/i.test(pasFaite) || url.searchParams.get("s") !== (await signeSeance(pasFaite, CRON))) return page("Lien invalide.", 403);
+    const { data, error } = await supa.from("seances").update({ statut: "annulee" }).eq("id", pasFaite).select("date,cliente_id");
+    if (error) return page("Oups, erreur : " + error.message, 500);
+    const se = data && data[0] ? data[0] : null;
+    let qui = "";
+    if (se) { const { data: cl } = await supa.from("clientes").select("prenom").eq("id", se.cliente_id).maybeSingle(); qui = cl?.prenom || ""; }
+    return page(`❌ C'est noté, Ornella !\n\nLa séance${qui ? " de " + qui : ""}${se ? " du " + jourLong(se.date) : ""} est marquée « pas eu lieu » : elle n'est plus comptée comme faite.\n\nTu peux fermer cette page.`);
+  }
+
   if (!CRON || req.headers.get("x-cron-secret") !== CRON) return new Response("Forbidden", { status: 403 });
-  const dry = new URL(req.url).searchParams.get("dry") === "1";
+  const dry = url.searchParams.get("dry") === "1";
   const today = parisDay(0), demain = parisDay(1), hier = parisDay(-1), j3 = parisDay(-3);
 
-  const [{ data: clientes }, { data: seances }, { data: accs }, { data: pays }, { data: qi }, { data: qn }, { data: bil }, { data: taches }, { data: mens }] = await Promise.all([
-    supa.from("clientes").select("id,prenom,nom,type,statut,email_perso,telephone,adresse,tutoiement,access_code,profile_id,created_at"),
-    supa.from("seances").select("id,cliente_id,date,heure,duree,type,statut").in("date", [today, demain]).eq("statut", "prevue").order("heure"),
+  const [{ data: clientes }, { data: seances }, { data: accs }, { data: pays }, { data: qi }, { data: qn }, { data: bil }, { data: tachesBrutes }, { data: mens }, { data: hierPrevues }] = await Promise.all([
+    supa.from("clientes").select("id,prenom,nom,type,statut,email_perso,telephone,adresse,tutoiement,access_code,profile_id,created_at,rappels_email"),
+    supa.from("seances").select("id,cliente_id,date,heure,duree,type,statut,lieu").in("date", [today, demain]).eq("statut", "prevue").order("heure"),
     supa.from("accompagnements").select("cliente_id,prix,montant_du,date_fin,formule"),
     supa.from("paiements").select("cliente_id,montant,date,mode,created_at"),
     supa.from("questionnaire_initial").select("cliente_id,created_at"),
     supa.from("questionnaire_nutrition").select("cliente_id,created_at"),
     supa.from("bilans").select("cliente_id,created_at,saisi_par"),
-    supa.from("taches_coach").select("titre,echeance,faite").eq("faite", false),
+    supa.from("taches_coach").select("id,titre,echeance,faite,cliente_id,created_at").eq("faite", false),
     supa.from("mensurations").select("cliente_id,created_at,saisi_par"),
+    supa.from("seances").select("id,cliente_id,heure").eq("date", hier).eq("statut", "prevue").order("heure"),
   ]);
   const CL: Record<string, any> = {}; (clientes || []).forEach((c) => (CL[c.id] = c));
   const AC: Record<string, any> = {}; (accs || []).forEach((a) => (AC[a.cliente_id] = a));
   const tu = (c: any, t: string, v: string) => (c?.tutoiement ? t : v);
   const depuisHier = (x: any) => x.created_at && String(x.created_at).slice(0, 10) >= hier;
-  const out: any = { rappels: [], relances: [], recap: "" };
+  const out: any = { rappels: [], relances: [], recap: "", auto_cochees: [], seances_cochees: [] };
   const aEnvoyerWA: string[] = [];
+
+  // ---- 0) Auto-coche des tâches d'encaissement déjà payées ---------------
+  // Tâche liée à une cliente, avec un montant « X € », échéance dans les 3 jours ou dépassée,
+  // et un paiement de cette cliente ≥ X saisi APRÈS la création de la tâche (+1 min).
+  // Un paiement ne coche qu'une seule tâche (ex. Peroncelle 150 € chaque mois).
+  const paiementsUtilises = new Set<number>();
+  const autoFaites: string[] = [];
+  const tachesTriees = [...(tachesBrutes || [])].sort((a, b) => String(a.echeance || "9999").localeCompare(String(b.echeance || "9999")));
+  for (const t of tachesTriees) {
+    if (!t.cliente_id || !t.echeance || t.echeance > parisDay(3)) continue;
+    if (!/(encaiss|récupér|recuper|solde|paiement|régler|payer)/i.test(t.titre)) continue;
+    const m = String(t.titre).match(/(\d+(?:[.,]\d+)?)\s*€/); if (!m) continue;
+    const montant = Number(m[1].replace(",", "."));
+    const apres = Date.parse(t.created_at) + 60e3;
+    const idx = (pays || []).findIndex((p, i) => !paiementsUtilises.has(i) && p.cliente_id === t.cliente_id
+      && Number(p.montant) >= montant - 0.01 && Date.parse(p.created_at) > apres);
+    if (idx >= 0) { paiementsUtilises.add(idx); autoFaites.push(t.id); out.auto_cochees.push(t.titre); }
+  }
+  if (!dry && autoFaites.length) await supa.from("taches_coach").update({ faite: true, faite_le: new Date().toISOString() }).in("id", autoFaites);
+  const taches = (tachesBrutes || []).filter((t) => !autoFaites.includes(t.id));
+
+  // ---- 0 bis) Séances de la VEILLE restées « prevue » → cochées d'office « realisee » ----
+  // Uniquement la veille (jamais plus ancien). Le récap donne un lien « Pas eu lieu » par séance.
+  const seancesHier = (hierPrevues || []).filter((s) => { const c = CL[s.cliente_id]; return c && c.statut !== "termine"; });
+  if (!dry && seancesHier.length) await supa.from("seances").update({ statut: "realisee" }).in("id", seancesHier.map((s) => s.id));
+  out.seances_cochees = seancesHier.map((s) => `${CL[s.cliente_id]?.prenom || "?"} ${h5(s.heure)}`);
 
   // ---- 1) Rappels J-1 ----------------------------------------------------
   for (const s of (seances || []).filter((x) => x.date === demain)) {
     const c = CL[s.cliente_id]; if (!c || c.statut === "termine") continue;
+    if (c.rappels_email === false) continue;   // la cliente ne veut pas de rappel (ex. Béatrice)
     const quand = `${jourLong(demain)}${s.heure ? " à " + h5(s.heure) : ""}`;
+    // Lieu de la séance (ex. la salle) ; à défaut, l'adresse de la cliente (sauf distanciel).
+    const lieu = s.lieu || (c.type !== "distanciel" ? c.adresse : "");
     const msg = `Coucou ${c.prenom} 😊 Petit rappel : ${tu(c, "on se voit", "nous nous voyons")} demain, ${quand} 💪 ${tu(c, "Pense", "Pensez")} à ${tu(c, "ta", "votre")} bouteille d'eau. À demain ! Ornella`;
     if (c.email_perso) {
-      const corps = `<p>${tu(c, "Coucou", "Bonjour")} ${esc(c.prenom)} 😊</p><p>Petit rappel : ${tu(c, "on se voit", "nous nous voyons")} <strong>demain, ${esc(quand)}</strong>${s.type ? ` (${esc(s.type)})` : ""}.</p>${c.adresse && c.type !== "distanciel" ? `<p>📍 ${esc(c.adresse)}</p>` : ""}<p>${tu(c, "Pense", "Pensez")} à ${tu(c, "ta", "votre")} bouteille d'eau et une tenue confortable 💪</p><p>Un empêchement ? ${tu(c, "Préviens-moi", "Prévenez-moi")} au plus vite sur WhatsApp : <a href="https://wa.me/${WA_ORNELLA}">ici</a>.</p><p>À demain !<br>Ornella</p>`;
+      const corps = `<p>${tu(c, "Coucou", "Bonjour")} ${esc(c.prenom)} 😊</p><p>Petit rappel : ${tu(c, "on se voit", "nous nous voyons")} <strong>demain, ${esc(quand)}</strong>${s.type ? ` (${esc(s.type)})` : ""}.</p>${lieu ? `<p>📍 ${esc(lieu)}</p>` : ""}<p>${tu(c, "Pense", "Pensez")} à ${tu(c, "ta", "votre")} bouteille d'eau et une tenue confortable 💪</p><p>Un empêchement ? ${tu(c, "Préviens-moi", "Prévenez-moi")} au plus vite sur WhatsApp : <a href="https://wa.me/${WA_ORNELLA}">ici</a>.</p><p>À demain !<br>Ornella</p>`;
       out.rappels.push({ cliente: c.prenom, envoi: await send(c.email_perso, c.prenom, `Rappel : ta séance demain ${s.heure ? "à " + h5(s.heure) : ""}`.replace("ta séance", tu(c, "ta séance", "votre séance")), emailHtml("Ta séance de demain 💪".replace("Ta", tu(c, "Ta", "Votre")), corps), dry) });
     }
     const wa = c.email_perso ? "" : waLink(c.telephone, msg);   // pas d'email → rappel WhatsApp à envoyer en 1 clic
@@ -120,23 +267,45 @@ Deno.serve(async (req) => {
   // ---- 3) Récap du matin pour Ornella ------------------------------------
   const ligne = (t: string) => `<li style="margin:4px 0">${t}</li>`;
   const bloc = (titre: string, items: string[]) => items.length ? `<h3 style="font-size:15px;margin:18px 0 6px;color:#C96358">${titre}</h3><ul style="padding-left:18px;margin:0">${items.join("")}</ul>` : "";
+  // Suivi clientes (bilans, programmes, nutrition…) — en tête du mail.
+  let suivi = { retard: [] as string[], bientot: [] as string[] };
+  try { suivi = await suiviClientes(clientes || []); } catch (e) { out.suivi_erreur = String((e as Error)?.message ?? e); }
+  out.suivi = { retard: suivi.retard.length, bientot: suivi.bientot.length };
   const sJour = (seances || []).filter((x) => x.date === today).map((s) => {
     const c = CL[s.cliente_id] || {};
-    const maps = c.adresse ? ` · <a href="https://maps.google.com/?q=${encodeURIComponent(c.adresse)}">itinéraire</a>` : "";
-    return ligne(`<strong>${h5(s.heure) || "?"}</strong> — ${esc(c.prenom)}${c.adresse ? ` · ${esc(c.adresse)}` : ""}${maps}`);
+    const lieu = s.lieu || c.adresse;   // lieu de la séance d'abord (ex. la salle)
+    const maps = lieu ? ` · <a href="https://maps.google.com/?q=${encodeURIComponent(lieu)}">itinéraire</a>` : "";
+    return ligne(`<strong>${h5(s.heure) || "?"}</strong> — ${esc(c.prenom)}${lieu ? ` · ${esc(lieu)}` : ""}${maps}`);
   });
+  // Séances de la veille cochées d'office, avec le lien « Pas eu lieu ».
+  const cocheesHier: string[] = [];
+  for (const s of seancesHier) {
+    const lienPas = CRON ? ` · <a href="${FN_URL}?pasfaite=${s.id}&s=${await signeSeance(s.id, CRON)}" style="color:#C0564B;font-weight:700;text-decoration:none">❌ Pas eu lieu</a>` : "";
+    cocheesHier.push(ligne(`${esc(CL[s.cliente_id]?.prenom)}${s.heure ? " · " + h5(s.heure) : ""}${lienPas}`));
+  }
   const recus: string[] = [];
   (qi || []).filter(depuisHier).forEach((x) => recus.push(ligne(`📋 ${esc(CL[x.cliente_id]?.prenom)} a rempli son questionnaire de démarrage`)));
   (qn || []).filter(depuisHier).forEach((x) => recus.push(ligne(`🥗 ${esc(CL[x.cliente_id]?.prenom)} a rempli son questionnaire alimentaire`)));
   (bil || []).filter((x) => depuisHier(x) && x.saisi_par === "cliente").forEach((x) => recus.push(ligne(`📊 ${esc(CL[x.cliente_id]?.prenom)} a envoyé son bilan`)));
   const mensQui = new Set((mens || []).filter((x) => depuisHier(x) && x.saisi_par === "cliente").map((x) => x.cliente_id));
   mensQui.forEach((id) => recus.push(ligne(`📏 ${esc(CL[id]?.prenom)} a envoyé ses mensurations`)));
-  const payes = (pays || []).filter(depuisHier).map((p) => ligne(`💶 ${esc(CL[p.cliente_id]?.prenom)} : ${euro(Number(p.montant))}${p.mode ? " (" + esc(p.mode) + ")" : ""}`));
-  const rattacher = (taches || []).filter((t) => /rattacher/i.test(t.titre)).map((t) => ligne(esc(t.titre)));
-  // Tâches / encaissements prévus aujourd'hui (ou oubliés les jours d'avant).
-  const aFaire = (taches || []).filter((t) => !/rattacher/i.test(t.titre) && t.echeance && t.echeance <= today)
-    .sort((a, b) => (a.echeance < b.echeance ? -1 : 1))
-    .map((t) => ligne(`${esc(t.titre)}${t.echeance < today ? ` <span style="color:#C0564B">(depuis le ${jourLong(t.echeance)})</span>` : ""}`));
+  // Paiements : on se base sur la DATE du paiement, pas sur la date de saisie.
+  const payeHier = (p: any) => { const d = String(p.date || "").slice(0, 10); return !!d && d >= hier && d <= today; };
+  const payes = (pays || []).filter(payeHier).map((p) => ligne(`💶 ${esc(CL[p.cliente_id]?.prenom)} : ${euro(Number(p.montant))}${p.mode ? " (" + esc(p.mode) + ")" : ""}`));
+  // Lien « ✅ C'est fait » signé pour chaque tâche.
+  const lienFait = async (t: any) => CRON && t.id ? ` · <a href="${FN_URL}?fait=${t.id}&s=${await signe(t.id, CRON)}" style="color:#2E7D4F;font-weight:700;text-decoration:none">✅ C'est fait</a>` : "";
+  const rattacher: string[] = [];
+  for (const t of taches.filter((t) => /rattacher/i.test(t.titre))) rattacher.push(ligne(esc(t.titre) + (await lienFait(t))));
+  // Tâches : le jour J, et le lendemain en « dernier rappel ». Au-delà : juste un compteur.
+  const aFaire: string[] = [];
+  const echues = taches.filter((t) => !/rattacher/i.test(t.titre) && t.echeance && t.echeance <= today)
+    .sort((a, b) => (a.echeance < b.echeance ? -1 : 1));
+  const anciennes = echues.filter((t) => t.echeance < hier);
+  for (const t of echues.filter((t) => t.echeance >= hier)) {
+    aFaire.push(ligne(`${esc(t.titre)}${t.echeance < today ? ` <span style="color:#C0564B">(dernier rappel)</span>` : ""}${await lienFait(t)}`));
+  }
+  if (anciennes.length) aFaire.push(ligne(`<span style="color:#8A766D">📂 + ${anciennes.length} tâche${anciennes.length > 1 ? "s" : ""} plus ancienne${anciennes.length > 1 ? "s" : ""} non cochée${anciennes.length > 1 ? "s" : ""} — <a href="${ESPACE}/coach.html" style="color:#8A766D">les voir / les cocher dans ton espace</a></span>`));
+  const autoTxt = out.auto_cochees.map((t: string) => ligne(`✅ Coché tout seul (paiement reçu) : ${esc(t)}`));
   const dettes: string[] = [];
   const fins: string[] = [];
   for (const c of clientes || []) {
@@ -151,12 +320,18 @@ Deno.serve(async (req) => {
     }
   }
   const envoyes = [
+    ...autoTxt,
     ...out.rappels.map((r: any) => ligne(`✉️ Rappel de séance envoyé à ${esc(r.cliente)}`)),
     ...out.relances.map((r: any) => ligne(`✉️ Relance questionnaire envoyée à ${esc(r.cliente)}`)),
   ];
   const corps = `<p>Bonjour Ornella ☀️ Voici ta journée du <strong>${jourLong(today)}</strong>.</p>`
+    + bloc(`🔴 En retard — à faire aujourd'hui (${suivi.retard.length})`, suivi.retard)
+    + bloc(`🟠 À prévoir cette semaine (${suivi.bientot.length})`, suivi.bientot)
     + (sJour.length ? bloc(`📅 Tes séances aujourd'hui (${sJour.length})`, sJour) : `<p>📅 Aucune séance aujourd'hui.</p>`)
+    + bloc("✅ Séances d'hier cochées comme faites", cocheesHier)
+    + (cocheesHier.length ? `<p style="font-size:12px;color:#8A766D;margin:6px 0 0">Tu ne les avais pas cochées, je l'ai fait pour toi. Une séance n'a pas eu lieu ? Appuie sur « ❌ Pas eu lieu » : elle ne sera pas comptée.</p>` : "")
     + bloc("📌 À faire / à encaisser aujourd'hui", aFaire)
+    + (aFaire.length ? `<p style="font-size:12px;color:#8A766D;margin:6px 0 0">Déjà fait ? Appuie sur « ✅ C'est fait » : la tâche ne reviendra plus.</p>` : "")
     + bloc("🆕 Reçu depuis hier", recus)
     + bloc("💶 Paiements reçus depuis hier", payes)
     + bloc("⚠️ Paiements à rattacher", rattacher)
@@ -166,6 +341,8 @@ Deno.serve(async (req) => {
     + bloc("💳 On te doit encore", dettes)
     + `<p style="margin-top:20px"><a href="${ESPACE}/coach.html" style="color:#C96358;font-weight:700">Ouvrir mon espace coach →</a></p>`;
   out.recap = corps;
-  out.recap_envoi = await send(ORNELLA, "Ornella", `☀️ Ta journée du ${jourLong(today)}${sJour.length ? ` — ${sJour.length} séance${sJour.length > 1 ? "s" : ""}` : ""}`, emailHtml("Ton récap du matin", corps), dry, false);
+  // Objet : le nombre de retards d'abord → visible directement dans la notification du téléphone.
+  const sujetRetard = suivi.retard.length ? `🔴 ${suivi.retard.length} en retard · ` : "";
+  out.recap_envoi = await send(ORNELLA, "Ornella", `${sujetRetard}☀️ Ta journée du ${jourLong(today)}${sJour.length ? ` — ${sJour.length} séance${sJour.length > 1 ? "s" : ""}` : ""}`, emailHtml("Ton récap du matin", corps), dry, false);
   return Response.json(out);
 });
