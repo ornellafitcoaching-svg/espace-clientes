@@ -9,6 +9,8 @@
 //   { "prenoms": ["Linda", …], "go": true }   → envoie
 //   sans "go" (ou ?dry=1)                     → n'envoie rien, renvoie sujets + HTML (aperçu)
 //   { …, "test_to": "adresse" }               → envoie les versions à cette adresse (test)
+//   { …, "mail": { subject, titre, corps, bouton, v } } → mail PERSONNALISÉ (ex. demande de
+//      bilan) : corps = HTML rédigé, bouton = libellé, v = onglet ouvert (v=bilan → formulaire).
 // ============================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
 
@@ -77,6 +79,18 @@ function contenu(c: any, a: any, nbProgs: number, nbPhotos: number) {
   return { subject, html };
 }
 
+// Mail personnalisé, même habillage, bouton = connexion en 1 clic vers l'onglet voulu.
+function perso(c: any, m: any) {
+  const lien = `${ESPACE}/espace.html?code=${encodeURIComponent(c.access_code)}${m.v && /^[a-z]+$/.test(m.v) ? "&v=" + m.v : ""}`;
+  const corps = String(m.corps || "").replace("{BOUTON}",
+    `<div style="text-align:center;margin:22px 0 8px"><a href="${lien}" style="display:inline-block;background:#C96358;color:#fff;text-decoration:none;font-weight:700;padding:14px 26px;border-radius:999px;font-size:16px">${esc(m.bouton || "Ouvrir mon espace")}</a></div>` +
+    `<p style="text-align:center;font-size:13px;color:#8A766D;margin:0 0 18px">Connexion automatique avec ce bouton, pas besoin de code.</p>`);
+  const html = `<div style="font-family:Arial,sans-serif;max-width:560px;margin:auto;color:#1E1616;line-height:1.55">
+  <div style="background:#2C1F1A;color:#fff;padding:18px 22px;border-radius:14px 14px 0 0"><div style="color:#C9957A;font-size:12px;letter-spacing:.1em;text-transform:uppercase;font-weight:700">Ornella Fit Coaching</div><div style="font-size:20px;font-weight:700;margin-top:4px">${esc(m.titre || "")}</div></div>
+  <div style="background:#F7F3F0;padding:20px 22px;border-radius:0 0 14px 14px;font-size:15px">${corps}</div></div>`;
+  return { subject: String(m.subject || ""), html };
+}
+
 async function send(to: string, name: string, subject: string, html: string) {
   if (!BREVO_KEY) return "pas de clé Brevo";
   const r = await fetch("https://api.brevo.com/v3/smtp/email", {
@@ -105,7 +119,7 @@ Deno.serve(async (req) => {
       supa.from("programmes").select("id", { count: "exact", head: true }).eq("cliente_id", c.id).eq("envoye", true),
       supa.from("photos").select("id", { count: "exact", head: true }).eq("cliente_id", c.id).eq("visibilite", "cliente"),
     ]);
-    const { subject, html } = contenu(c, acc?.[0], nbProgs || 0, nbPhotos || 0);
+    const { subject, html } = body.mail ? perso(c, body.mail) : contenu(c, acc?.[0], nbProgs || 0, nbPhotos || 0);
     if (dry) { out.push({ prenom: c.prenom, a_email: !!c.email_perso, subject, html }); continue; }
     const to = body.test_to || c.email_perso;
     if (!to) { out.push({ prenom: c.prenom, statut: "pas d'email" }); continue; }

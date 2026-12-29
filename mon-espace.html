@@ -46,6 +46,9 @@
 <script>
 let D = null;          // dossier de la cliente
 let VIEW = new URLSearchParams(location.search).get("v") || "accueil";  // vue courante (?v=photos depuis l'email)
+// ?v=bilan (lien « fais ton bilan » d'un email) → onglet Bilans + formulaire ouvert directement.
+const OPEN_BILAN = VIEW === "bilan";
+if (OPEN_BILAN) VIEW = "bilans";
 let PRENOM = "";       // prénom de la cliente (pour les messages WhatsApp)
 let PREV_VISIT = null; // date de la dernière visite (localStorage) → encart « Nouveautés »
 const esc = s => (s==null?"":String(s)).replace(/[&<>"]/g,m=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[m]));
@@ -1524,6 +1527,12 @@ document.getElementById("main").addEventListener("click", (e)=>{
   try { mountWhatsApp(); } catch(e){ console.error(e); }
   try { computeSeanceNotif(); } catch(e){ console.error(e); }
   try { render(); } catch(e){ console.error(e); }
+  // Lien « fais ton bilan » : on ouvre le formulaire, puis on retire ?v=bilan de l'adresse
+  // (sinon l'icône de l'écran d'accueil rouvrirait le bilan à chaque fois).
+  if (OPEN_BILAN) {
+    try { const u = new URL(location.href); u.searchParams.delete("v"); history.replaceState(null, "", u.pathname.split("/").pop() + u.search); } catch(_) {}
+    try { addMyBilan(); } catch(e){ console.error(e); }
+  }
   // Mini-appli + notifications (bloc au-dessus du contenu, n'empêche jamais l'affichage).
   try { PushEspace.init({ tu: D.cliente.tutoiement !== false, code: D.cliente.access_code }); } catch(e){ console.error(e); }
   // Enregistre la connexion (dernière visite + compteur) — totalement découplé du chargement.
