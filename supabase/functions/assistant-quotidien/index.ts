@@ -33,6 +33,8 @@
 //     Envoyée seulement s'il y a du retard ou quelque chose à prévoir. ?dry=1 → aperçu
 //     dans la réponse (out.push), rien n'est envoyé. ?push=1 → envoie UNIQUEMENT la
 //     notification (test), sans mail ni coche.
+// v16 : push vers les abonnements de l'ESPACE COACH (coach_push_subs, migration_24) ;
+//     ceux du journal seulement s'il n'y en a aucun.
 // Appel : header x-cron-secret (private.config cron_secret). ?dry=1 → n'envoie rien,
 // ne coche rien, renvoie le contenu (test). Une seule exécution par jour.
 // ============================================================================
@@ -179,7 +181,10 @@ async function pushOrnella(title: string, body: string) {
   const { data: keys } = await supa.rpc("push_keys");
   if (!keys?.pub || !keys?.priv) return "pas de clés VAPID";
   webpush.setVapidDetails("mailto:" + ORNELLA, keys.pub, keys.priv);
-  const { data: subs } = await supa.rpc("push_subs_list");
+  // Abonnements de l'ESPACE COACH (migration_24) ; à défaut seulement, ceux du journal.
+  const { data: coach } = await supa.from("coach_push_subs").select("endpoint,p256dh,auth");
+  const viaCoach = !!(coach && coach.length);
+  const subs = viaCoach ? coach : (await supa.rpc("push_subs_list")).data;
   let sent = 0;
   for (const s of subs || []) {
     try {
@@ -187,7 +192,10 @@ async function pushOrnella(title: string, body: string) {
         JSON.stringify({ title, body, url: `${ESPACE}/coach.html` }), { TTL: 6 * 3600 });
       sent++;
     } catch (e: any) {
-      if (e?.statusCode === 404 || e?.statusCode === 410) await supa.rpc("push_sub_delete", { ep: s.endpoint });
+      if (e?.statusCode === 404 || e?.statusCode === 410) {
+        if (viaCoach) await supa.from("coach_push_subs").delete().eq("endpoint", s.endpoint);
+        else await supa.rpc("push_sub_delete", { ep: s.endpoint });
+      }
     }
   }
   return sent;

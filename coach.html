@@ -9,12 +9,26 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,600;0,700;1,600;1,700&family=DM+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="css/app.css?v=f03">
+<!-- Espace coach installable sur l'écran d'accueil (notifications push sur le téléphone) -->
+<link rel="manifest" href="manifest-coach.webmanifest">
+<link rel="apple-touch-icon" href="img/coach-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="OF Coach">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#2C1F1A">
+<style>
+  /* Cloche des notifications : compacte ; sur téléphone on masque le prénom pour que tout tienne */
+  #pushBell{padding:6px 10px;min-width:0}
+  @media (max-width:480px){ #who{display:none} }
+</style>
 </head>
 <body>
 <header class="topbar">
   <a class="brand" href="coach.html">Ornella <small>Espace&nbsp;Coach</small></a>
   <span class="spacer"></span>
   <span class="who" id="who"></span>
+  <button class="btn-ghost btn-sm" id="pushBell" type="button" aria-label="Notifications sur ce téléphone">🔕</button>
   <button class="btn-ghost btn-sm" id="logout">Déconnexion</button>
 </header>
 
@@ -32,6 +46,9 @@
 
   <!-- Bannière : une table a mal répondu (on prévient au lieu d'afficher du vide) -->
   <div id="loadWarn"></div>
+
+  <!-- Notifications push sur le téléphone d'Ornella (js/push-coach.js) -->
+  <div id="pushCoach"></div>
 
   <!-- Notifs importantes (🆕) toujours visibles, quel que soit l'onglet -->
   <div id="pinnedNotifs"></div>
@@ -107,6 +124,7 @@
 <script src="js/finances.js?v=f12"></script>
 <script src="js/prospects.js?v=p2"></script>
 <script src="js/revente.js?v=e01"></script>
+<script src="js/push-coach.js?v=n1"></script>
 <script>
 let STATE = { clientes: [], byId: {}, filter: null, q: "", sort: "", agendaView: "list" };
 
@@ -1116,6 +1134,7 @@ function openPendingLot(){
   if (!p) return; // pas de session / mauvais rôle → déjà redirigé vers la connexion
   document.getElementById("who").textContent = (p.prenom||"Coach");
   document.getElementById("logout").onclick = () => Auth.signOut();
+  try { PushCoach.init(); } catch (_) {}   // notifications sur le téléphone (n'empêche jamais la page de charger)
   document.getElementById("q").addEventListener("input", e => { STATE.q = e.target.value.trim(); renderList(); });
   document.getElementById("sort").addEventListener("change", e => { STATE.sort = e.target.value; renderList(); });
   // Bouton « ✓ » sur une notif (en haut OU dans « À traiter ») → la masquer.
