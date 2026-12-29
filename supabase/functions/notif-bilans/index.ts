@@ -9,10 +9,14 @@
 // saisit elle-même ne déclenche rien. Une ligne est notifiée une seule fois
 // (colonne notif_coach_at, migration_23).
 //
+// v2 : + NOTIFICATION PUSH sur l'iPhone d'Ornella (même canal que le journal alimentaire
+// et le récap du matin : push_keys / push_subs_list). Envoyée une seule fois, avec le mail.
+//
 // Appel : header x-cron-secret (private.config cron_secret). ?dry=1 → n'envoie rien
 // et ne marque rien, renvoie ce qui partirait (test).
 // ============================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
+import webpush from "npm:web-push@3.6.7";
 
 const supa = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!, {
   auth: { persistSession: false },
@@ -46,6 +50,25 @@ async function send(subject: string, html: string) {
     body: JSON.stringify({ sender: SENDER, to: [{ email: ORNELLA, name: "Ornella" }], subject, htmlContent: html }),
   });
   return r.ok ? "ok" : "erreur " + r.status;
+}
+
+// Notification push (v2). Un abonnement expiré (404 / 410) est supprimé.
+async function pushOrnella(title: string, body: string, url: string) {
+  const { data: keys } = await supa.rpc("push_keys");
+  if (!keys?.pub || !keys?.priv) return "pas de clés VAPID";
+  webpush.setVapidDetails("mailto:" + ORNELLA, keys.pub, keys.priv);
+  const { data: subs } = await supa.rpc("push_subs_list");
+  let sent = 0;
+  for (const s of subs || []) {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+        JSON.stringify({ title, body, url }), { TTL: 24 * 3600 });
+      sent++;
+    } catch (e: any) {
+      if (e?.statusCode === 404 || e?.statusCode === 410) await supa.rpc("push_sub_delete", { ep: s.endpoint });
+    }
+  }
+  return sent;
 }
 
 const bloc = (titre: string, lignes: string[]) => lignes.length
@@ -177,6 +200,11 @@ Deno.serve(async (req) => {
     const statut = dry ? "dry" : await send(sujet, emailHtml(`${esc(prenom)} — ${esc(liste)}`, html));
     out.push({ cliente: prenom, quoi, statut, ...(dry ? { sujet, html } : {}) });
     if (statut !== "ok") continue;   // dry, ou échec Brevo → on retentera au prochain passage
+    // Push : seulement quand le mail est parti (sinon on retente au prochain passage).
+    const poids = (lot.bilans || []).map((b: any) => b.poids).find((v: any) => v != null);
+    const corpsPush = (poids != null ? `Poids : ${num(poids)} kg · ` : "") + "Touche pour ouvrir sa fiche et lui répondre 💬";
+    try { out[out.length - 1].push = await pushOrnella(sujet, corpsPush, `${ESPACE}/cliente.html?id=${encodeURIComponent(id)}`); }
+    catch (e) { out[out.length - 1].push = "erreur " + String((e as Error)?.message ?? e); }
     const now = new Date().toISOString();
     for (const t of TABLES) {
       const rows = lot[t] || [];
