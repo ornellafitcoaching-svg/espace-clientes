@@ -28,10 +28,16 @@
 //     l'objet du mail (visible dans la notification du téléphone).
 //     ⚠️ DÉPLOIEMENT : lancer d'abord `node tools/build-calc-suivi.mjs` (régénère
 //     calc.js ici à partir de js/calc.js), puis déployer index.ts + calc.js.
+// v14 : NOTIFICATION PUSH sur l'iPhone d'Ornella en même temps que le mail (même canal
+//     que les rappels du journal alimentaire : push_keys / push_subs_list, web-push VAPID).
+//     Envoyée seulement s'il y a du retard ou quelque chose à prévoir. ?dry=1 → aperçu
+//     dans la réponse (out.push), rien n'est envoyé. ?push=1 → envoie UNIQUEMENT la
+//     notification (test), sans mail ni coche.
 // Appel : header x-cron-secret (private.config cron_secret). ?dry=1 → n'envoie rien,
 // ne coche rien, renvoie le contenu (test). Une seule exécution par jour.
 // ============================================================================
 import { createClient } from "npm:@supabase/supabase-js@2";
+import webpush from "npm:web-push@3.6.7";
 
 // Logique partagée avec l'espace coach (js/calc.js copié au déploiement).
 (globalThis as any).window = globalThis;
@@ -120,6 +126,8 @@ async function suiviClientes(clientes: any[]) {
   const A: Record<string, any> = {}; (acc.data || []).forEach((a: any) => (A[a.cliente_id] = a));
   const S = group(sea), B = group(bil), BD = group(bdem), P = group(prog), M = group(mens), QI = group(qi), QN = group(qn);
   const retard: string[] = [], bientot: string[] = [];
+  // Version courte en texte brut pour la notification push : « Linda : bilan ».
+  const courtRetard: string[] = [], courtBientot: string[] = [];
   const li = (t: string) => `<li style="margin:5px 0">${t}</li>`;
   const wa = (c: any, msg: string, label: string) => {
     const h = waLink(c.telephone, msg);
@@ -141,22 +149,78 @@ async function suiviClientes(clientes: any[]) {
         const enRetard = b.joursAvant !== null && b.joursAvant < 0;
         const txt = `${nom} — bilan ${enRetard ? `<span style="color:#C0564B">en retard depuis le ${quand(b.prochain)}</span>` : `à faire le ${quand(b.prochain)}`}${wa(cl, Calc.bilanMsg(cl, enRetard), "lui demander")}`;
         (enRetard ? retard : bientot).push(li(txt));
+        (enRetard ? courtRetard : courtBientot).push(`${cl.prenom} : bilan`);
       } else if (a.type === "bilan_fin") {
         retard.push(li(`${nom} — 🏁 bilan de fin à faire${wa(cl, Calc.bilanFinMsg(cl), "lui demander")}`));
+        courtRetard.push(`${cl.prenom} : bilan de fin`);
       } else if (a.type === "fin_termine") {
         retard.push(li(`${nom} — ⏳ ${esc(a.label)}${wa(cl, Calc.renouvellementMsg(cl), "proposer la suite")}`));
+        courtRetard.push(`${cl.prenom} : à renouveler`);
       } else if (a.type === "programme" || a.type === "nutrition_mensuelle") {
         const ps = Calc.programmeStatus(c, a.type === "programme" ? "sportif" : "nutrition");
         const enRetard = !ps || ps.jamais || ps.statut === "retard";
         const date = ps && ps.prochain ? (enRetard ? ` <span style="color:#C0564B">(échéance dépassée : ${quand(ps.prochain)})</span>` : ` (pour le ${quand(ps.prochain)})`) : "";
         (enRetard ? retard : bientot).push(li(`${nom} — ${a.icon} ${esc(a.label)}${date}`));
+        (enRetard ? courtRetard : courtBientot).push(`${cl.prenom} : ${a.type === "programme" ? "programme" : "nutrition"}`);
       } else if (a.type === "prevoir_seances" || a.type === "seances") {
         const st = Calc.seancesStats(c.accompagnement, c.seances);
         bientot.push(li(`${nom} — ${a.icon} ${esc(a.label)} (${st.restantes} restante${st.restantes > 1 ? "s" : ""} au forfait)`));
+        courtBientot.push(`${cl.prenom} : séances à caler`);
       }
     }
   }
-  return { retard, bientot };
+  return { retard, bientot, courtRetard, courtBientot };
+}
+
+// ---- Notification push (v14) : même canal que les rappels du journal ---------
+// Les abonnements (push_subs) sont ceux de l'iPhone d'Ornella. Un abonnement expiré
+// (404 / 410) est supprimé, comme dans rappels-repas.
+async function pushOrnella(title: string, body: string) {
+  const { data: keys } = await supa.rpc("push_keys");
+  if (!keys?.pub || !keys?.priv) return "pas de clés VAPID";
+  webpush.setVapidDetails("mailto:" + ORNELLA, keys.pub, keys.priv);
+  const { data: subs } = await supa.rpc("push_subs_list");
+  let sent = 0;
+  for (const s of subs || []) {
+    try {
+      await webpush.sendNotification({ endpoint: s.endpoint, keys: { p256dh: s.p256dh, auth: s.auth } },
+        JSON.stringify({ title, body, url: `${ESPACE}/coach.html` }), { TTL: 6 * 3600 });
+      sent++;
+    } catch (e: any) {
+      if (e?.statusCode === 404 || e?.statusCode === 410) await supa.rpc("push_sub_delete", { ep: s.endpoint });
+    }
+  }
+  return sent;
+}
+// « Linda : bilan · Béatrice : bilan · … » coupé proprement (une notification iPhone
+// n'affiche que 3-4 lignes).
+function resumeCourt(brut: string[], max = 150) {
+  // Regroupe par cliente : « Linda : bilan », « Linda : nutrition » → « Linda : bilan + nutrition ».
+  const ordre: string[] = [], quoi: Record<string, string[]> = {};
+  for (const x of brut) {
+    const i = x.indexOf(" : "); const qui = i > 0 ? x.slice(0, i) : x; const q = i > 0 ? x.slice(i + 3) : "";
+    if (!quoi[qui]) { quoi[qui] = []; ordre.push(qui); }
+    if (q && !quoi[qui].includes(q)) quoi[qui].push(q);
+  }
+  const items = ordre.map((qui) => quoi[qui].length ? `${qui} : ${quoi[qui].join(" + ")}` : qui);
+  let out = "";
+  for (let i = 0; i < items.length; i++) {
+    const next = out ? out + " · " + items[i] : items[i];
+    if (next.length > max) return out + ` · +${items.length - i} autre${items.length - i > 1 ? "s" : ""}`;
+    out = next;
+  }
+  return out;
+}
+// Titre + texte de la notification, ou null s'il n'y a rien à faire.
+function notifSuivi(suivi: { courtRetard: string[]; courtBientot: string[] }, nbSeances: number) {
+  const nbClientes = (l: string[]) => new Set(l.map((x) => x.split(" : ")[0])).size;
+  const nR = nbClientes(suivi.courtRetard), nB = nbClientes(suivi.courtBientot);
+  if (!nR && !nB) return null;
+  const title = nR ? `🔴 ${nR} cliente${nR > 1 ? "s" : ""} en retard` : `🟠 ${nB} cliente${nB > 1 ? "s" : ""} à suivre cette semaine`;
+  let body = resumeCourt(nR ? suivi.courtRetard : suivi.courtBientot);
+  if (nR && nB) body += ` — et ${nB} à prévoir`;
+  if (nbSeances) body += ` · 📅 ${nbSeances} séance${nbSeances > 1 ? "s" : ""} aujourd'hui`;
+  return { title, body };
 }
 
 Deno.serve(async (req) => {
@@ -188,6 +252,18 @@ Deno.serve(async (req) => {
   if (!CRON || req.headers.get("x-cron-secret") !== CRON) return new Response("Forbidden", { status: 403 });
   const dry = url.searchParams.get("dry") === "1";
   const today = parisDay(0), demain = parisDay(1), hier = parisDay(-1), j3 = parisDay(-3);
+
+  // ?push=1 → UNIQUEMENT la notification du suivi clientes (pour tester) : aucun mail,
+  // aucune séance cochée, aucune tâche touchée.
+  if (url.searchParams.get("push") === "1") {
+    const [{ data: cls }, { data: sjr }] = await Promise.all([
+      supa.from("clientes").select("id,prenom,nom,type,statut,telephone,adresse,tutoiement,access_code"),
+      supa.from("seances").select("id").eq("date", today).eq("statut", "prevue"),
+    ]);
+    const notif = notifSuivi(await suiviClientes(cls || []), (sjr || []).length);
+    if (!notif) return Response.json({ push: "rien à signaler" });
+    return Response.json({ push: { ...notif, envoi: dry ? "dry" : await pushOrnella(notif.title, notif.body) } });
+  }
 
   const [{ data: clientes }, { data: seances }, { data: accs }, { data: pays }, { data: qi }, { data: qn }, { data: bil }, { data: tachesBrutes }, { data: mens }, { data: hierPrevues }] = await Promise.all([
     supa.from("clientes").select("id,prenom,nom,type,statut,email_perso,telephone,adresse,tutoiement,access_code,profile_id,created_at,rappels_email"),
@@ -268,7 +344,7 @@ Deno.serve(async (req) => {
   const ligne = (t: string) => `<li style="margin:4px 0">${t}</li>`;
   const bloc = (titre: string, items: string[]) => items.length ? `<h3 style="font-size:15px;margin:18px 0 6px;color:#C96358">${titre}</h3><ul style="padding-left:18px;margin:0">${items.join("")}</ul>` : "";
   // Suivi clientes (bilans, programmes, nutrition…) — en tête du mail.
-  let suivi = { retard: [] as string[], bientot: [] as string[] };
+  let suivi = { retard: [] as string[], bientot: [] as string[], courtRetard: [] as string[], courtBientot: [] as string[] };
   try { suivi = await suiviClientes(clientes || []); } catch (e) { out.suivi_erreur = String((e as Error)?.message ?? e); }
   out.suivi = { retard: suivi.retard.length, bientot: suivi.bientot.length };
   const sJour = (seances || []).filter((x) => x.date === today).map((s) => {
@@ -344,5 +420,15 @@ Deno.serve(async (req) => {
   // Objet : le nombre de retards d'abord → visible directement dans la notification du téléphone.
   const sujetRetard = suivi.retard.length ? `🔴 ${suivi.retard.length} en retard · ` : "";
   out.recap_envoi = await send(ORNELLA, "Ornella", `${sujetRetard}☀️ Ta journée du ${jourLong(today)}${sJour.length ? ` — ${sJour.length} séance${sJour.length > 1 ? "s" : ""}` : ""}`, emailHtml("Ton récap du matin", corps), dry, false);
+
+  // ---- 4) Notification push sur le téléphone (v14) ---------------------------
+  // Seulement s'il y a quelque chose à faire : pas de notification « tout va bien ».
+  const notif = notifSuivi(suivi, sJour.length);
+  if (notif) {
+    out.push = { ...notif };
+    if (!dry) {
+      try { out.push.envoi = await pushOrnella(notif.title, notif.body); } catch (e) { out.push.envoi = "erreur " + String((e as Error)?.message ?? e); }
+    }
+  }
   return Response.json(out);
 });
