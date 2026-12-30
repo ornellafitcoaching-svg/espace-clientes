@@ -35,6 +35,14 @@
 //     notification (test), sans mail ni coche.
 // v16 : push vers les abonnements de l'ESPACE COACH (coach_push_subs, migration_24) ;
 //     ceux du journal seulement s'il n'y en a aucun.
+// v17 : un récap qui dit vrai —
+//   • rappels_email = false (ex. Béatrice) → plus de bilan réclamé pour elle ;
+//   • « ✅ C'est fait » sur chaque ligne du suivi : la ligne disparaît jusqu'à la prochaine
+//     échéance (table recap_masques, migration_26) ;
+//   • cliente en présentiel sans séance depuis 45 jours et sans rendez-vous → UNE seule
+//     ligne « la relancer ou la mettre en pause ? » au lieu de plusieurs retards ;
+//   • « Prévoir des séances » compte seulement celles qui restent à caler ;
+//   • plus de compteur « + N tâches anciennes » (il renvoyait vers une page sans tâches).
 // Appel : header x-cron-secret (private.config cron_secret). ?dry=1 → n'envoie rien,
 // ne coche rien, renvoie le contenu (test). Une seule exécution par jour.
 // ============================================================================
@@ -69,6 +77,9 @@ async function hmac(texte: string, cle: string) {
   return Array.from(new Uint8Array(s)).map((x) => x.toString(16).padStart(2, "0")).join("").slice(0, 32);
 }
 const signe = (id: string, cle: string) => hmac("tache:" + id, cle);
+const signeSuivi = (id: string, type: string, cle: string) => hmac("suivi:" + id + ":" + type, cle);
+// Lignes du suivi qu'on peut masquer → nombre de jours avant qu'elles puissent revenir.
+const MASQUE_JOURS: Record<string, number> = { bilan: 28, bilan_fin: 28, fin_termine: 14, programme: 28, nutrition_mensuelle: 28, prevoir_seances: 14, seances: 14, sans_seance: 14 };
 const signeSeance = (id: string, cle: string) => hmac("seance:" + id, cle);
 function page(msg: string, status = 200) {
   return new Response(msg, { status, headers: { "Content-Type": "text/plain; charset=utf-8" } });
@@ -113,8 +124,8 @@ async function send(to: string, name: string, subject: string, html: string, dry
 // ---- Suivi clientes (v13) : mêmes alertes que le tableau de bord coach -----
 // Dossiers construits comme dans coach.html (loadDashboard) puis Calc.alertes(c).
 // Renvoie { retard: [li…], bientot: [li…] }.
-async function suiviClientes(clientes: any[]) {
-  const [acc, sea, bil, bdem, prog, mens, qi, qn] = await Promise.all([
+async function suiviClientes(clientes: any[], cle: string) {
+  const [acc, sea, bil, bdem, prog, mens, qi, qn, masq] = await Promise.all([
     supa.from("accompagnements").select("cliente_id,seances_prevues,seances_faites_init,date_debut,date_fin,nutrition_active,nb_mois,prix,montant_du,formule"),
     supa.from("seances").select("id,cliente_id,statut,date,type,heure"),
     supa.from("bilans").select("cliente_id,date,saisi_par,created_at"),
@@ -123,7 +134,9 @@ async function suiviClientes(clientes: any[]) {
     supa.from("mensurations").select("cliente_id,type,saisi_par,created_at,date"),
     supa.from("questionnaire_initial").select("cliente_id,date,saisi_par,created_at"),
     supa.from("questionnaire_nutrition").select("cliente_id,date,saisi_par,created_at"),
+    supa.from("recap_masques").select("cliente_id,type").gt("jusqu_au", parisDay(0)),
   ]);
+  const masques = new Set((masq.data || []).map((x: any) => x.cliente_id + ":" + x.type));
   const group = (r: any) => { const m: Record<string, any[]> = {}; (r.data || []).forEach((x: any) => (m[x.cliente_id] ||= []).push(x)); return m; };
   const A: Record<string, any> = {}; (acc.data || []).forEach((a: any) => (A[a.cliente_id] = a));
   const S = group(sea), B = group(bil), BD = group(bdem), P = group(prog), M = group(mens), QI = group(qi), QN = group(qn);
@@ -145,28 +158,44 @@ async function suiviClientes(clientes: any[]) {
     let al: any[] = [];
     try { al = Calc.alertes(c); } catch (_) { continue; }
     const nom = `<strong>${esc(cl.prenom)}</strong>`;
+    const fait = async (type: string) => cle ? ` · <a href="${FN_URL}?suivi=${cl.id}&t=${type}&s=${await signeSuivi(cl.id, type, cle)}" style="color:#2E7D4F;font-weight:700;text-decoration:none">✅ C'est fait</a>` : "";
+    // Présentiel sans séance depuis 45 jours et sans rendez-vous à venir : une seule ligne.
+    const faites = c.seances.filter((x: any) => x.statut === "realisee" && x.date).map((x: any) => x.date).sort();
+    const derniere = faites[faites.length - 1];
+    const aVenir = c.seances.filter((x: any) => x.statut === "prevue" && x.date >= parisDay(0)).length;
+    if (cl.statut === "active" && cl.type === "presentiel" && derniere && derniere < parisDay(-45) && !aVenir) {
+      if (!masques.has(cl.id + ":sans_seance")) {
+        bientot.push(li(`${nom} — 💤 plus de séance depuis le ${quand(derniere)} : la relancer, ou la mettre en pause ?${await fait("sans_seance")}`));
+        courtBientot.push(`${cl.prenom} : à relancer`);
+      }
+      continue;
+    }
     for (const a of al) {
+      if (masques.has(cl.id + ":" + a.type)) continue;
+      if (a.type === "bilan" && cl.rappels_email === false) continue;   // elle ne veut pas de rappel
+      const ok = MASQUE_JOURS[a.type] ? await fait(a.type) : "";
       if (a.type === "bilan") {
         const b = Calc.bilanEtat(c);
         const enRetard = b.joursAvant !== null && b.joursAvant < 0;
-        const txt = `${nom} — bilan ${enRetard ? `<span style="color:#C0564B">en retard depuis le ${quand(b.prochain)}</span>` : `à faire le ${quand(b.prochain)}`}${wa(cl, Calc.bilanMsg(cl, enRetard), "lui demander")}`;
+        const txt = `${nom} — bilan ${enRetard ? `<span style="color:#C0564B">en retard depuis le ${quand(b.prochain)}</span>` : `à faire le ${quand(b.prochain)}`}${wa(cl, Calc.bilanMsg(cl, enRetard), "lui demander")}${ok}`;
         (enRetard ? retard : bientot).push(li(txt));
         (enRetard ? courtRetard : courtBientot).push(`${cl.prenom} : bilan`);
       } else if (a.type === "bilan_fin") {
-        retard.push(li(`${nom} — 🏁 bilan de fin à faire${wa(cl, Calc.bilanFinMsg(cl), "lui demander")}`));
+        retard.push(li(`${nom} — 🏁 bilan de fin à faire${wa(cl, Calc.bilanFinMsg(cl), "lui demander")}${ok}`));
         courtRetard.push(`${cl.prenom} : bilan de fin`);
       } else if (a.type === "fin_termine") {
-        retard.push(li(`${nom} — ⏳ ${esc(a.label)}${wa(cl, Calc.renouvellementMsg(cl), "proposer la suite")}`));
+        retard.push(li(`${nom} — ⏳ ${esc(a.label)}${wa(cl, Calc.renouvellementMsg(cl), "proposer la suite")}${ok}`));
         courtRetard.push(`${cl.prenom} : à renouveler`);
       } else if (a.type === "programme" || a.type === "nutrition_mensuelle") {
         const ps = Calc.programmeStatus(c, a.type === "programme" ? "sportif" : "nutrition");
         const enRetard = !ps || ps.jamais || ps.statut === "retard";
         const date = ps && ps.prochain ? (enRetard ? ` <span style="color:#C0564B">(échéance dépassée : ${quand(ps.prochain)})</span>` : ` (pour le ${quand(ps.prochain)})`) : "";
-        (enRetard ? retard : bientot).push(li(`${nom} — ${a.icon} ${esc(a.label)}${date}`));
+        (enRetard ? retard : bientot).push(li(`${nom} — ${a.icon} ${esc(a.label)}${date}${ok}`));
         (enRetard ? courtRetard : courtBientot).push(`${cl.prenom} : ${a.type === "programme" ? "programme" : "nutrition"}`);
       } else if (a.type === "prevoir_seances" || a.type === "seances") {
-        const st = Calc.seancesStats(c.accompagnement, c.seances);
-        bientot.push(li(`${nom} — ${a.icon} ${esc(a.label)} (${st.restantes} restante${st.restantes > 1 ? "s" : ""} au forfait)`));
+        const aCaler = Math.max(0, Calc.seancesStats(c.accompagnement, c.seances).restantes - aVenir);
+        if (!aCaler) continue;
+        bientot.push(li(`${nom} — ${a.icon} ${esc(a.label)} (encore ${aCaler} à caler)${ok}`));
         courtBientot.push(`${cl.prenom} : séances à caler`);
       }
     }
@@ -257,6 +286,17 @@ Deno.serve(async (req) => {
     return page(`❌ C'est noté, Ornella !\n\nLa séance${qui ? " de " + qui : ""}${se ? " du " + jourLong(se.date) : ""} est marquée « pas eu lieu » : elle n'est plus comptée comme faite.\n\nTu peux fermer cette page.`);
   }
 
+  // ---- Lien « ✅ C'est fait » sur une ligne du suivi (bilan, programme…) ----
+  const suiviId = url.searchParams.get("suivi");
+  if (suiviId) {
+    const type = url.searchParams.get("t") || "";
+    if (!CRON || !/^[0-9a-f-]{36}$/i.test(suiviId) || !MASQUE_JOURS[type] || url.searchParams.get("s") !== (await signeSuivi(suiviId, type, CRON))) return page("Lien invalide.", 403);
+    const retour = parisDay(MASQUE_JOURS[type]);
+    const { error } = await supa.from("recap_masques").upsert({ cliente_id: suiviId, type, jusqu_au: retour }, { onConflict: "cliente_id,type" });
+    if (error) return page("Oups, erreur : " + error.message, 500);
+    return page(`✅ C'est noté, Ornella !\n\nCette ligne ne reviendra pas dans ton récap avant le ${jourLong(retour)}.\n\nTu peux fermer cette page.`);
+  }
+
   if (!CRON || req.headers.get("x-cron-secret") !== CRON) return new Response("Forbidden", { status: 403 });
   const dry = url.searchParams.get("dry") === "1";
   const today = parisDay(0), demain = parisDay(1), hier = parisDay(-1), j3 = parisDay(-3);
@@ -265,10 +305,10 @@ Deno.serve(async (req) => {
   // aucune séance cochée, aucune tâche touchée.
   if (url.searchParams.get("push") === "1") {
     const [{ data: cls }, { data: sjr }] = await Promise.all([
-      supa.from("clientes").select("id,prenom,nom,type,statut,telephone,adresse,tutoiement,access_code"),
+      supa.from("clientes").select("id,prenom,nom,type,statut,telephone,adresse,tutoiement,access_code,rappels_email"),
       supa.from("seances").select("id").eq("date", today).eq("statut", "prevue"),
     ]);
-    const notif = notifSuivi(await suiviClientes(cls || []), (sjr || []).length);
+    const notif = notifSuivi(await suiviClientes(cls || [], CRON), (sjr || []).length);
     if (!notif) return Response.json({ push: "rien à signaler" });
     return Response.json({ push: { ...notif, envoi: dry ? "dry" : await pushOrnella(notif.title, notif.body) } });
   }
@@ -353,7 +393,7 @@ Deno.serve(async (req) => {
   const bloc = (titre: string, items: string[]) => items.length ? `<h3 style="font-size:15px;margin:18px 0 6px;color:#C96358">${titre}</h3><ul style="padding-left:18px;margin:0">${items.join("")}</ul>` : "";
   // Suivi clientes (bilans, programmes, nutrition…) — en tête du mail.
   let suivi = { retard: [] as string[], bientot: [] as string[], courtRetard: [] as string[], courtBientot: [] as string[] };
-  try { suivi = await suiviClientes(clientes || []); } catch (e) { out.suivi_erreur = String((e as Error)?.message ?? e); }
+  try { suivi = await suiviClientes(clientes || [], CRON); } catch (e) { out.suivi_erreur = String((e as Error)?.message ?? e); }
   out.suivi = { retard: suivi.retard.length, bientot: suivi.bientot.length };
   const sJour = (seances || []).filter((x) => x.date === today).map((s) => {
     const c = CL[s.cliente_id] || {};
@@ -380,15 +420,13 @@ Deno.serve(async (req) => {
   const lienFait = async (t: any) => CRON && t.id ? ` · <a href="${FN_URL}?fait=${t.id}&s=${await signe(t.id, CRON)}" style="color:#2E7D4F;font-weight:700;text-decoration:none">✅ C'est fait</a>` : "";
   const rattacher: string[] = [];
   for (const t of taches.filter((t) => /rattacher/i.test(t.titre))) rattacher.push(ligne(esc(t.titre) + (await lienFait(t))));
-  // Tâches : le jour J, et le lendemain en « dernier rappel ». Au-delà : juste un compteur.
+  // Tâches : le jour J, et le lendemain en « dernier rappel ». Au-delà : plus rien.
   const aFaire: string[] = [];
   const echues = taches.filter((t) => !/rattacher/i.test(t.titre) && t.echeance && t.echeance <= today)
     .sort((a, b) => (a.echeance < b.echeance ? -1 : 1));
-  const anciennes = echues.filter((t) => t.echeance < hier);
   for (const t of echues.filter((t) => t.echeance >= hier)) {
     aFaire.push(ligne(`${esc(t.titre)}${t.echeance < today ? ` <span style="color:#C0564B">(dernier rappel)</span>` : ""}${await lienFait(t)}`));
   }
-  if (anciennes.length) aFaire.push(ligne(`<span style="color:#8A766D">📂 + ${anciennes.length} tâche${anciennes.length > 1 ? "s" : ""} plus ancienne${anciennes.length > 1 ? "s" : ""} non cochée${anciennes.length > 1 ? "s" : ""} — <a href="${ESPACE}/coach.html" style="color:#8A766D">les voir / les cocher dans ton espace</a></span>`));
   const autoTxt = out.auto_cochees.map((t: string) => ligne(`✅ Coché tout seul (paiement reçu) : ${esc(t)}`));
   const dettes: string[] = [];
   const fins: string[] = [];
@@ -415,7 +453,7 @@ Deno.serve(async (req) => {
     + bloc("✅ Séances d'hier cochées comme faites", cocheesHier)
     + (cocheesHier.length ? `<p style="font-size:12px;color:#8A766D;margin:6px 0 0">Tu ne les avais pas cochées, je l'ai fait pour toi. Une séance n'a pas eu lieu ? Appuie sur « ❌ Pas eu lieu » : elle ne sera pas comptée.</p>` : "")
     + bloc("📌 À faire / à encaisser aujourd'hui", aFaire)
-    + (aFaire.length ? `<p style="font-size:12px;color:#8A766D;margin:6px 0 0">Déjà fait ? Appuie sur « ✅ C'est fait » : la tâche ne reviendra plus.</p>` : "")
+    + (aFaire.length ? `<p style="font-size:12px;color:#8A766D;margin:6px 0 0">Déjà fait ? Appuie sur « ✅ C'est fait » : la ligne ne reviendra plus.</p>` : "")
     + bloc("🆕 Reçu depuis hier", recus)
     + bloc("💶 Paiements reçus depuis hier", payes)
     + bloc("⚠️ Paiements à rattacher", rattacher)
