@@ -69,6 +69,12 @@ async function renderFinances(cache){
   const chEpargne = charges.filter(estEpargne);
   const totCIC = sum(chCIC), totPro = sum(chPro), totEpargne = sum(chEpargne);
 
+  // Virement Revolut → CIC = charges qui restent à passer − solde réel du CIC (un découvert s'ajoute).
+  // À partir du 25, on prépare le mois suivant (toutes les charges). Charge sans date = comptée.
+  const jourNum = Number(String(today).slice(8,10));
+  const chResteCIC = jourNum >= 25 ? chCIC : chCIC.filter(f => { const j = /\ble (\d{1,2})(?:er)?\b/.exec(f.note||""); return !j || Number(j[1]) >= jourNum; });
+  const moisVirement = jourNum >= 25 ? addM(now, 1) : now;
+
   // ---- Dépenses variables -------------------------------------------------
   const deps = F.filter(f => f.kind === "depense");
   const depMois = m => sum(deps.filter(f => ym(f.mois) === m));
@@ -167,7 +173,7 @@ async function renderFinances(cache){
 
   // ---- 1. L'ESSENTIEL DU MOIS -------------------------------------------------
   const c = calc(now);
-  const vir = F.find(f => f.kind === "virement" && ym(f.mois) === now);
+  const vir = F.find(f => f.kind === "virement" && ym(f.mois) === moisVirement);
   const okMois = c.reste >= 0;
   // L'essentiel : ce qui rentre, ce qui sort, ce qui reste — chaque ligne dit ce qu'elle contient.
   const nomsClientes = [...new Set([...c.recus.map(p => nom(p.cliente_id)), ...c.aRecevoir.map(f => nom(f.cliente_id) || f.libelle)].filter(Boolean))].join(", ");
@@ -185,7 +191,7 @@ async function renderFinances(cache){
         <tr><td colspan="2" style="padding:14px 4px 4px;font-weight:700;color:${rouge}">📤 Ce qui sort</td></tr>
         ${lg("URSSAF à mettre de côté", "26 % des paiements de tes clientes", "−"+euro(c.urssaf))}
         ${lg("Abonnements pro", chPro.map(f=>esc(f.libelle.replace(/\s*\(.*\)/,""))).join(", "), "−"+euro(totPro))}
-        ${lg("Tes prélèvements perso (CIC)", "loyer, crédits, assurances, voiture… = le virement à faire", "−"+euro(totCIC))}
+        ${lg("Tes prélèvements perso (CIC)", "loyer, crédits, assurances, voiture…", "−"+euro(totCIC))}
         ${lg("Tes dépenses", c.depenses > depMois(now) ? "essence, courses, Luciana (moyenne de tes mois)" : "essence, courses, Luciana (ce que tu as noté)", "−"+euro(c.depenses))}
         ${c.pa.misDeCote ? lg("Pack reçu, mis de côté pour les mois suivants", "", "−"+euro(c.pa.misDeCote)) : ""}
         ${lg("Total qui sort", "", euro(sort), { fort:true })}
@@ -193,8 +199,8 @@ async function renderFinances(cache){
       </table>
       ${okMois ? "" : `<div style="margin-top:8px"><strong>🛒 Pour combler, vends une de ces options :</strong><ul style="margin:4px 0 0 18px;padding:0">${c.aVendre.map(t => `<li>${t}</li>`).join("")}</ul></div>`}
       <div style="margin-top:12px;padding:10px 12px;border-radius:12px;background:rgba(201,99,88,.07);display:flex;justify-content:space-between;align-items:center;gap:10px">
-        <div>🏦 <strong>Virement à faire : Revolut → CIC</strong><div class="isub">pour payer tes prélèvements perso</div></div>
-        <div style="text-align:right"><strong style="font-size:1.1rem">${euro(totCIC)}</strong><div style="margin-top:4px">${vir && vir.fait ? `✅ fait <button class="btn-ghost" data-fin-virundo="${vir.id}" style="padding:1px 6px;font-size:.7rem">annuler</button>` : `<button class="btn-accent" data-fin-virok="1" style="padding:3px 9px;font-size:.76rem">C'est fait</button>`}</div></div>
+        <div>🏦 <strong>Virement à faire : Revolut → CIC</strong><div class="isub">on part de ton vrai solde CIC, à chaque fois</div></div>
+        <div style="text-align:right"><div>${vir && vir.fait ? `<strong style="font-size:1.1rem">${euro(vir.montant)}</strong><br>✅ fait <button class="btn-ghost" data-fin-virundo="${vir.id}" style="padding:1px 6px;font-size:.7rem">annuler</button>` : `<button class="btn-accent" data-fin-virok="1" style="padding:10px 12px;font-size:.82rem">🧮 Calculer mon virement</button>`}</div></div>
       </div>
     `, okMois ? vert : rouge);
 
@@ -283,7 +289,7 @@ async function renderFinances(cache){
   const blocCharges = carte(`
       <div style="font-weight:700;margin:2px 0">🏠 Prélevé sur CIC (perso)</div>
       ${chCIC.map(f => ligneEdit(f, f.note?esc(f.note):"")).join("")}
-      ${L("Total CIC = virement à faire", euro(totCIC), { top:true })}
+      ${L("Total CIC par mois", euro(totCIC), { top:true })}
       <div style="font-weight:700;margin:14px 0 2px">💼 Abonnements pro (Revolut)</div>
       ${chPro.map(f => ligneEdit(f, f.note?esc(f.note):"")).join("") || `<p class="isub">Aucun.</p>`}
       ${L("Total pro", euro(totPro), { top:true })}
@@ -448,8 +454,21 @@ async function renderFinances(cache){
         UI.toast("Paiement enregistré dans la fiche ✅"); return refresh();
       }
       if (d.finVirok){
-        const row = { kind:"virement", libelle:"Virement Revolut → CIC", montant: totCIC, mois: now+"-01", fait:true };
-        const { error } = vir ? await sb.from("finances").update({ fait:true, montant: totCIC }).eq("id", vir.id) : await sb.from("finances").insert(row);
+        const v = await UI.form({ title:"🏦 Mon virement vers le CIC", submit:"Calculer", fields:[
+          { name:"solde", label:"Combien as-tu sur ton CIC, là maintenant ? (€)", type:"text", required:true, placeholder:"ex. 85,20 ou -126,85", hint:"Mets un moins devant si tu es à découvert" } ]});
+        if (!v) return;
+        const brut = String(v.solde).replace(/[−–]/g,"-").replace(/[\s€]/g,"").replace(",", ".");
+        if (!/^[+-]?\d+(\.\d+)?$/.test(brut)) { UI.toast("Solde invalide : écris juste le montant", "err"); return; }
+        const solde = Number(brut), aPayer = sum(chResteCIC), aVirer = Math.max(0, Math.ceil(r2(aPayer - solde)));
+        if (!aVirer){ UI.toast(`Rien à virer : ton CIC couvre déjà tes ${euro(aPayer)} de prélèvements ✅`); return; }
+        const ok = await UI.form({ fields:[], submit:"C'est viré ✅", title:`<div style="font-weight:400;font-size:.92rem;text-align:left">
+          Prélèvements à payer (${moisSeul(moisVirement).toLowerCase()}) : <strong>${euro(aPayer)}</strong><br>
+          ${solde < 0 ? `Découvert à combler : <strong>+${euro(-solde)}</strong>` : `Déjà sur ton CIC : <strong>−${euro(solde)}</strong>`}<br>
+          <div style="font-size:1.15rem;margin:10px 0"><strong>👉 Vire ${euro(aVirer)} sur ton CIC</strong></div>
+          Vérifie que tu as cette somme sur Revolut. Appuie sur « C'est viré » seulement une fois le virement fait.</div>` });
+        if (ok === null) return;
+        const row = { kind:"virement", libelle:"Virement Revolut → CIC", montant: aVirer, mois: moisVirement+"-01", fait:true };
+        const { error } = vir ? await sb.from("finances").update({ fait:true, montant: aVirer }).eq("id", vir.id) : await sb.from("finances").insert(row);
         if (error) throw error; UI.toast("Virement noté ✅"); return refresh();
       }
       if (d.finVirundo){ const { error } = await sb.from("finances").update({ fait:false }).eq("id", d.finVirundo); if (error) throw error; return refresh(); }
